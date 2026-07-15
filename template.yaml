@@ -1,0 +1,210 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Registration workflow orchestrator powered by AWS Step Functions
+
+Parameters:
+  MockApiFailureRate:
+    Type: Number
+    Default: 0.5
+    MinValue: 0
+    MaxValue: 1
+    Description: Probability that the mock external API returns HTTP 503
+  ProjectName:
+    Type: String
+    Default: registration-workflow
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 15
+    MemorySize: 256
+    Architectures:
+      - arm64
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+
+Resources:
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-output-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldReports
+            Status: Enabled
+            ExpirationInDays: 90
+
+  MockApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-mock-api"
+      CodeUri: src/mock_api/
+      Handler: app.handler
+      Description: Fake credit bureau API that fails intentionally
+      Environment:
+        Variables:
+          MOCK_API_FAILURE_RATE: !Ref MockApiFailureRate
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins:
+            - "*"
+          AllowMethods:
+            - GET
+          AllowHeaders:
+            - "*"
+
+  ValidateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-validate"
+      CodeUri: src/validate/
+      Handler: app.handler
+      Description: Validates registration payload structure
+
+  EnrichFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-enrich"
+      CodeUri: src/enrich/
+      Handler: app.handler
+      Timeout: 20
+      Description: Consumes the external credit bureau API
+      Environment:
+        Variables:
+          MOCK_API_URL: !GetAtt MockApiFunctionUrl.FunctionUrl
+          REQUEST_TIMEOUT_SECONDS: "5"
+
+  ConsolidateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-consolidate"
+      CodeUri: src/consolidate/
+      Handler: app.handler
+      Description: Consolidates data and writes the report to S3
+      Environment:
+        Variables:
+          OUTPUT_BUCKET_NAME: !Ref OutputBucket
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref OutputBucket
+
+  FailureHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-failure-handler"
+      CodeUri: src/failure_handler/
+      Handler: app.handler
+      Description: Stores failure reports after retries are exhausted
+      Environment:
+        Variables:
+          OUTPUT_BUCKET_NAME: !Ref OutputBucket
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref OutputBucket
+
+  RegistrationStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${ProjectName}-state-machine"
+      Type: STANDARD
+      DefinitionUri: statemachine/registration_workflow.asl.json
+      DefinitionSubstitutions:
+        ValidateFunctionArn: !GetAtt ValidateFunction.Arn
+        EnrichFunctionArn: !GetAtt EnrichFunction.Arn
+        ConsolidateFunctionArn: !GetAtt ConsolidateFunction.Arn
+        FailureHandlerFunctionArn: !GetAtt FailureHandlerFunction.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ValidateFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref EnrichFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ConsolidateFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref FailureHandlerFunction
+        - Statement:
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ERROR
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/${ProjectName}"
+      RetentionInDays: 14
+
+  StartExecutionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-start-execution"
+      CodeUri: src/start_execution/
+      Handler: app.handler
+      Description: HTTP entrypoint that starts the Step Functions workflow
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref RegistrationStateMachine
+      Policies:
+        - StepFunctionsExecutionPolicy:
+            StateMachineName: !GetAtt RegistrationStateMachine.Name
+      Events:
+        StartApi:
+          Type: HttpApi
+          Properties:
+            Path: /registrations
+            Method: POST
+            ApiId: !Ref HttpApi
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: prod
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowHeaders:
+          - Content-Type
+        AllowMethods:
+          - POST
+          - GET
+          - OPTIONS
+
+Outputs:
+  StateMachineArn:
+    Description: ARN of the registration state machine
+    Value: !Ref RegistrationStateMachine
+  ApiEndpoint:
+    Description: HTTP API endpoint to start a workflow
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/prod/registrations"
+  OutputBucketName:
+    Description: S3 bucket for success and failure reports
+    Value: !Ref OutputBucket
+  MockApiUrl:
+    Description: Function URL of the mock external API
+    Value: !GetAtt MockApiFunctionUrl.FunctionUrl

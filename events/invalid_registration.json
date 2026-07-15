@@ -1,0 +1,7 @@
+{
+  "registration_id": "reg-bad-01",
+  "full_name": "Jo",
+  "email": "not-an-email",
+  "document_number": "123",
+  "source": "web-form"
+}

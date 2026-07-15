@@ -1,0 +1,107 @@
+{
+  "Comment": "Registration validation workflow with Retry/Catch on external API enrichment",
+  "StartAt": "ValidateInput",
+  "States": {
+    "ValidateInput": {
+      "Type": "Task",
+      "Comment": "Validates payload structure and business rules",
+      "Resource": "${ValidateFunctionArn}",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["ValidationError"],
+          "ResultPath": "$.error",
+          "Next": "ValidationFailed"
+        }
+      ],
+      "Next": "EnrichFromExternalApi"
+    },
+    "EnrichFromExternalApi": {
+      "Type": "Task",
+      "Comment": "Calls external credit bureau API (simulated 50% failures)",
+      "Resource": "${EnrichFunctionArn}",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["ExternalApiError"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        },
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["ExternalApiError", "States.Timeout", "States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "HandleApiFailure"
+        }
+      ],
+      "Next": "ConsolidateAndStore"
+    },
+    "ConsolidateAndStore": {
+      "Type": "Task",
+      "Comment": "Builds the final report and stores it in S3",
+      "Resource": "${ConsolidateFunctionArn}",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "End": true
+    },
+    "HandleApiFailure": {
+      "Type": "Task",
+      "Comment": "Persists failure details after retries are exhausted",
+      "Resource": "${FailureHandlerFunctionArn}",
+      "Parameters": {
+        "registration_id.$": "$.registration_id",
+        "full_name.$": "$.full_name",
+        "email.$": "$.email",
+        "document_number.$": "$.document_number",
+        "error.$": "$.error"
+      },
+      "Next": "ApiFailureRecorded"
+    },
+    "ApiFailureRecorded": {
+      "Type": "Succeed",
+      "Comment": "Failure was handled and stored; execution ends gracefully"
+    },
+    "ValidationFailed": {
+      "Type": "Fail",
+      "Error": "ValidationError",
+      "Cause": "Input payload failed structural validation"
+    }
+  }
+}
